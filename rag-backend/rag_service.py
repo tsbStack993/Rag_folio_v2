@@ -1,3 +1,4 @@
+import asyncio
 import json
 import math
 import os
@@ -5,6 +6,8 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Any
 
 import httpx
+
+import translator_service
 
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
 OLLAMA_EMBED_MODEL = os.environ.get("OLLAMA_EMBED_MODEL", "nomic-embed-text")
@@ -64,6 +67,20 @@ async def condense_followup_query(
     return condensed_query.strip()
 
 
+async def prepare_search_query(
+    prompt: str,
+    history: list[dict[str, str]],
+) -> tuple[str, bool]:
+    is_burmese = translator_service.contains_burmese(prompt)
+    english_prompt = prompt
+    if is_burmese:
+        english_prompt = await asyncio.to_thread(
+            translator_service.translate_my_to_en,
+            prompt,
+        )
+    return await condense_followup_query(english_prompt, history), is_burmese
+
+
 def vector_literal(embedding: list[float]) -> str:
     if len(embedding) != EMBEDDING_DIMENSIONS:
         raise ValueError(
@@ -79,7 +96,11 @@ async def embed_query(text: str) -> list[float]:
     async with httpx.AsyncClient(timeout=30.0) as client:
         response = await client.post(
             f"{OLLAMA_BASE_URL}/api/embed",
-            json={"model": OLLAMA_EMBED_MODEL, "input": query_for_embedding},
+            json={
+                "model": OLLAMA_EMBED_MODEL,
+                "input": query_for_embedding,
+                "options": {"num_gpu": 0},
+            },
         )
         response.raise_for_status()
         payload = response.json()
@@ -288,7 +309,7 @@ def build_messages(
         context_block = "No relevant textbook excerpts were retrieved."
 
     system_prompt = (
-        "Answer using the provided textbook context. Synthesize direct answers from relevant "
+        "Answer in English using the provided textbook context. Synthesize direct answers from relevant "
         "facts, including lists, headings, and parenthetical notes. Do not invent unsupported "
         "details or acronym expansions. Reply exactly 'I don't know based on the provided "
         "documents.' only if the context contains no relevant facts at all."

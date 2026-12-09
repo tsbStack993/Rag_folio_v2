@@ -28,6 +28,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 import rag_service
+import translator_service
 
 load_dotenv()
 logging.basicConfig(
@@ -612,7 +613,7 @@ async def stream_chat(
         session = require_owned_session(connection, session_id, user_id)
         history_rows = connection.execute(
             """
-            SELECT sender, content
+            SELECT sender, content, rag_metadata
             FROM messages
             WHERE session_id = %s
             ORDER BY created_at DESC, id DESC
@@ -641,19 +642,48 @@ async def stream_chat(
             (content, datetime.now(timezone.utc), session_id),
         )
 
-    history = [
-        {"role": row["sender"], "content": row["content"]}
-        for row in reversed(history_rows)
-    ]
+    history = []
+    for row in reversed(history_rows):
+        metadata = row.get("rag_metadata")
+        english_content = (
+            metadata.get("english_content") if isinstance(metadata, dict) else None
+        )
+        history.append(
+            {
+                "role": row["sender"],
+                "content": english_content
+                if isinstance(english_content, str)
+                else row["content"],
+            }
+        )
 
     try:
-        search_query = await rag_service.condense_followup_query(content, history)
+        search_query, is_burmese = await rag_service.prepare_search_query(content, history)
     except Exception as error:
         logger.exception("Chat query condensation failed for chat session %s", session_id)
         raise HTTPException(
             status_code=502,
             detail=f"Could not prepare the chat search query with Ollama: {error}",
         ) from error
+
+    if is_burmese:
+        user_metadata = {"english_content": search_query}
+        try:
+            with database() as connection:
+                connection.execute(
+                    "UPDATE messages SET rag_metadata = %s WHERE id = %s",
+                    (Jsonb(user_metadata), user_message["id"]),
+                )
+            user_message["rag_metadata"] = user_metadata
+        except Exception as error:
+            logger.exception(
+                "Could not save English chat memory for session %s",
+                session_id,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Could not save the English conversation memory.",
+            ) from error
 
     try:
         query_embedding = await rag_service.embed_query(search_query)
@@ -681,7 +711,7 @@ async def stream_chat(
         ) from error
 
     citations = [citation_from_chunk(chunk) for chunk in chunks]
-    ollama_messages = rag_service.build_messages(content, chunks, history)
+    ollama_messages = rag_service.build_messages(search_query, chunks, history)
     sources_payload = {
         "type": "sources",
         "sources": citations,
@@ -694,10 +724,23 @@ async def stream_chat(
         try:
             async for token in rag_service.stream_completion(ollama_messages):
                 response_parts.append(token)
-                yield sse_event({"type": "token", "content": token})
+                if not is_burmese:
+                    yield sse_event({"type": "token", "content": token})
 
             if not response_parts:
                 raise RuntimeError("Ollama returned an empty response")
+
+            english_reply = "".join(response_parts)
+            if is_burmese:
+                reply = await asyncio.to_thread(
+                    translator_service.translate_en_to_my,
+                    english_reply,
+                )
+                if not reply.strip():
+                    raise RuntimeError("NLLB returned an empty Burmese translation")
+                yield sse_event({"type": "token", "content": reply})
+            else:
+                reply = english_reply
 
             with database() as connection:
                 assistant_message = connection.execute(
@@ -710,7 +753,7 @@ async def stream_chat(
                     """,
                     (
                         session_id,
-                        "".join(response_parts),
+                        reply,
                         Jsonb(citations),
                         Jsonb(
                             {
@@ -718,6 +761,11 @@ async def stream_chat(
                                 "retrieved_chunks": len(chunks),
                                 "history_messages": len(history),
                                 "sources": citations,
+                                **(
+                                    {"english_content": english_reply}
+                                    if is_burmese
+                                    else {}
+                                ),
                             }
                         ),
                     ),

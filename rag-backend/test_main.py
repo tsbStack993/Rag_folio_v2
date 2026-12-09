@@ -15,6 +15,7 @@ os.environ.setdefault("AUTH_SECRET", "unit-test-signing-secret-long-enough")
 import main
 import rag_service
 import ingest_documents
+import translator_service
 
 
 class ApiHelpersTest(unittest.TestCase):
@@ -555,6 +556,61 @@ class ApiHelpersTest(unittest.TestCase):
 
 
 class ChatStreamTest(unittest.IsolatedAsyncioTestCase):
+    def make_stream_dependencies(self, history_rows: list[dict] | None = None):
+        session_id = uuid4()
+        user_id = uuid4()
+        session = {"id": session_id, "subject_id": "subject-id"}
+        user_message = {
+            "id": uuid4(),
+            "session_id": session_id,
+            "sender": "user",
+            "content": "question",
+            "sources": None,
+            "rag_metadata": None,
+            "created_at": datetime.now(timezone.utc),
+        }
+        assistant_message = {
+            "id": uuid4(),
+            "session_id": session_id,
+            "sender": "assistant",
+            "content": "answer",
+            "sources": [],
+            "rag_metadata": {},
+            "created_at": datetime.now(timezone.utc),
+        }
+        connection = MagicMock()
+
+        def execute(query, params=None):
+            normalized = " ".join(query.split()).lower()
+            result = MagicMock()
+            if normalized.startswith("select id, subject_id"):
+                result.fetchone.return_value = session
+            elif normalized.startswith("select sender, content, rag_metadata"):
+                result.fetchall.return_value = history_rows or []
+            elif normalized.startswith("insert into messages"):
+                if "values (%s, 'assistant'" in normalized:
+                    result.fetchone.return_value = assistant_message
+                else:
+                    result.fetchone.return_value = user_message
+            return result
+
+        connection.execute.side_effect = execute
+        database_context = MagicMock()
+        database_context.__enter__.return_value = connection
+        database_context.__exit__.return_value = False
+        return session_id, user_id, assistant_message, connection, database_context
+
+    async def collect_events(self, response) -> list[dict]:
+        chunks = []
+        async for chunk in response.body_iterator:
+            chunks.append(chunk.decode() if isinstance(chunk, bytes) else chunk)
+        return [
+            json.loads(line.removeprefix("data: "))
+            for chunk in chunks
+            for line in chunk.splitlines()
+            if line.startswith("data: ")
+        ]
+
     async def test_quiz_command_is_rejected_before_chat_database_access(self) -> None:
         with patch("main.database") as database_mock:
             with self.assertRaises(main.HTTPException) as raised:
@@ -567,8 +623,216 @@ class ChatStreamTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raised.exception.status_code, 400)
         database_mock.assert_not_called()
 
+    async def test_english_stream_keeps_live_tokens_without_translation(self) -> None:
+        (
+            session_id,
+            user_id,
+            _,
+            _,
+            database_context,
+        ) = self.make_stream_dependencies()
+
+        async def completion(_messages):
+            yield "English "
+            yield "answer"
+
+        with (
+            patch("main.database", return_value=database_context),
+            patch(
+                "main.rag_service.prepare_search_query",
+                new_callable=AsyncMock,
+                return_value=("English query", False),
+            ),
+            patch("main.rag_service.embed_query", new_callable=AsyncMock, return_value=[0.0] * 768),
+            patch("main.rag_service.retrieve_top_chunks", return_value=[]),
+            patch("main.rag_service.stream_completion", side_effect=completion),
+            patch("main.translator_service.translate_en_to_my") as translate_response,
+        ):
+            response = await main.stream_chat(
+                session_id,
+                main.CreateMessage(content="English question"),
+                user_id=user_id,
+            )
+            events = await self.collect_events(response)
+
+        token_contents = [
+            event["content"] for event in events if event["type"] == "token"
+        ]
+        self.assertEqual(token_contents, ["English ", "answer"])
+        translate_response.assert_not_called()
+
+    async def test_burmese_stream_translates_and_saves_english_memory(self) -> None:
+        (
+            session_id,
+            user_id,
+            assistant_message,
+            connection,
+            database_context,
+        ) = self.make_stream_dependencies()
+        assistant_message["content"] = "မြန်မာအဖြေ"
+
+        async def completion(_messages):
+            yield "English answer"
+
+        with (
+            patch("main.database", return_value=database_context),
+            patch(
+                "main.rag_service.condense_followup_query",
+                new_callable=AsyncMock,
+                return_value="English search query",
+            ),
+            patch(
+                "main.translator_service.translate_my_to_en",
+                return_value="English source query",
+            ) as translate_query,
+            patch("main.rag_service.embed_query", new_callable=AsyncMock, return_value=[0.0] * 768),
+            patch("main.rag_service.retrieve_top_chunks", return_value=[]) as retrieve,
+            patch("main.rag_service.stream_completion", side_effect=completion),
+            patch(
+                "main.translator_service.translate_en_to_my",
+                return_value="မြန်မာအဖြေ",
+            ) as translate_response,
+        ):
+            response = await main.stream_chat(
+                session_id,
+                main.CreateMessage(content="မြန်မာမေးခွန်း"),
+                user_id=user_id,
+            )
+            events = await self.collect_events(response)
+
+        retrieve.assert_called_once()
+        self.assertEqual(
+            retrieve.call_args.kwargs["query_text"],
+            "English search query",
+        )
+        translate_query.assert_called_once_with("မြန်မာမေးခွန်း")
+        translate_response.assert_called_once_with("English answer")
+        self.assertEqual(
+            [event["content"] for event in events if event["type"] == "token"],
+            ["မြန်မာအဖြေ"],
+        )
+        done_event = next(event for event in events if event["type"] == "done")
+        self.assertEqual(done_event["assistantMessage"]["content"], "မြန်မာအဖြေ")
+        assistant_insert = next(
+            call
+            for call in connection.execute.call_args_list
+            if "VALUES (%s, 'assistant'" in " ".join(call.args[0].split())
+        )
+        metadata = assistant_insert.args[1][3].obj
+        self.assertEqual(metadata["english_content"], "English answer")
+
 
 class RagServiceQueryTest(unittest.IsolatedAsyncioTestCase):
+    def test_contains_burmese_checks_both_myanmar_unicode_blocks(self) -> None:
+        self.assertTrue(translator_service.contains_burmese("မင်္ဂလာပါ"))
+        self.assertTrue(translator_service.contains_burmese("\uaa60"))
+        self.assertFalse(translator_service.contains_burmese("Hello, world!"))
+
+    async def test_english_query_preparation_skips_translation(self) -> None:
+        with (
+            patch("rag_service.translator_service.translate_my_to_en") as translate,
+            patch(
+                "rag_service.condense_followup_query",
+                new_callable=AsyncMock,
+                return_value="What is cloud computing?",
+            ) as condense,
+        ):
+            prepared = await rag_service.prepare_search_query("Cloud computing", [])
+
+        self.assertEqual(prepared, ("What is cloud computing?", False))
+        translate.assert_not_called()
+        condense.assert_awaited_once_with("Cloud computing", [])
+
+    async def test_burmese_query_is_translated_before_condensation(self) -> None:
+        with (
+            patch(
+                "rag_service.translator_service.translate_my_to_en",
+                return_value="What is infrastructure as a service?",
+            ) as translate,
+            patch(
+                "rag_service.condense_followup_query",
+                new_callable=AsyncMock,
+                return_value="Infrastructure as a service",
+            ) as condense,
+        ):
+            prepared = await rag_service.prepare_search_query("IaaS ဆိုတာဘာလဲ", [])
+
+        self.assertEqual(prepared, ("Infrastructure as a service", True))
+        translate.assert_called_once_with("IaaS ဆိုတာဘာလဲ")
+        condense.assert_awaited_once_with(
+            "What is infrastructure as a service?",
+            [],
+        )
+
+    async def test_query_embedding_requests_cpu_only(self) -> None:
+        response = MagicMock()
+        response.json.return_value = {"embeddings": [[0.0] * 768]}
+        client = MagicMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=False)
+        client.post = AsyncMock(return_value=response)
+
+        with patch("rag_service.httpx.AsyncClient", return_value=client):
+            embedding = await rag_service.embed_query("Cloud computing")
+
+        self.assertEqual(len(embedding), 768)
+        payload = client.post.await_args.kwargs["json"]
+        self.assertEqual(payload["options"], {"num_gpu": 0})
+
+    def test_translation_splits_long_lines_and_preserves_line_breaks(self) -> None:
+        class FakeTokenizer:
+            src_lang = None
+
+            def encode(self, text):
+                return text.split()
+
+            def convert_ids_to_tokens(self, ids):
+                return ids
+
+            def tokenize(self, text):
+                return text.split()
+
+            def convert_tokens_to_string(self, tokens):
+                return " ".join(tokens)
+
+            def convert_tokens_to_ids(self, tokens):
+                return tokens
+
+            def decode(self, tokens, skip_special_tokens):
+                return "translated"
+
+        class FakeTranslator:
+            def __init__(self):
+                self.calls = []
+
+            def translate_batch(self, source, target_prefix, beam_size):
+                self.calls.append((source, target_prefix, beam_size))
+                return [type("Result", (), {"hypotheses": [["mya_Mymr", "translated"]]})()]
+
+        fake_tokenizer = FakeTokenizer()
+        fake_translator = FakeTranslator()
+        with (
+            patch(
+                "translator_service._load_model",
+                return_value=(fake_tokenizer, fake_translator),
+            ),
+            patch("translator_service.MAX_INPUT_TOKENS", 2),
+        ):
+            translated = translator_service.translate_en_to_my(
+                "one two three\n\nfour"
+            )
+
+        self.assertEqual(translated, "translated translated\n\ntranslated")
+        self.assertEqual(len(fake_translator.calls), 3)
+        self.assertTrue(
+            all(
+                len(call[0][0]) <= 2
+                and call[1] == [["mya_Mymr"]]
+                and call[2] == 4
+                for call in fake_translator.calls
+            )
+        )
+
     async def test_condense_followup_without_history_expands_short_query(self) -> None:
         with patch("rag_service.httpx.AsyncClient") as async_client:
             query = await rag_service.condense_followup_query("IaaS", [])

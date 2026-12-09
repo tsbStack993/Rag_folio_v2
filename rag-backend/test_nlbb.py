@@ -33,31 +33,35 @@ def test_translation():
     # --- Step 1: Burmese (mya_Mymr) -> English (eng_Latn) ---
     tokenizer.src_lang = "mya_Mymr"
     source_tokens = tokenizer.convert_ids_to_tokens(tokenizer.encode(burmese_question))
-    
-    target_prefix = [tokenizer.get_lang_id("eng_Latn")]
+
     results = translator.translate_batch(
         [source_tokens],
-        target_prefix=[target_prefix],
-        beam_size=4
+        target_prefix=[["eng_Latn"]],
+        beam_size=4,
     )
-    
-    translated_tokens = results[0].hypotheses[0]
-    english_text = tokenizer.decode(tokenizer.convert_tokens_to_ids(translated_tokens))
+
+    translated_tokens = results[0].hypotheses[0][1:]  # skip leading "eng_Latn"
+    english_text = tokenizer.decode(
+        tokenizer.convert_tokens_to_ids(translated_tokens),
+        skip_special_tokens=True,
+    )
     print(f"Translated (English): {english_text}")
-    
+
     # --- Step 2: English (eng_Latn) -> Burmese (mya_Mymr) ---
     tokenizer.src_lang = "eng_Latn"
     source_tokens_en = tokenizer.convert_ids_to_tokens(tokenizer.encode(english_text))
-    
-    target_prefix_my = [tokenizer.get_lang_id("mya_Mymr")]
+
     results_my = translator.translate_batch(
         [source_tokens_en],
-        target_prefix=[target_prefix_my],
-        beam_size=4
+        target_prefix=[["mya_Mymr"]],
+        beam_size=4,
     )
-    
-    back_tokens = results_my[0].hypotheses[0]
-    back_burmese_text = tokenizer.decode(tokenizer.convert_tokens_to_ids(back_tokens))
+
+    back_tokens = results_my[0].hypotheses[0][1:]  # skip leading "mya_Mymr"
+    back_burmese_text = tokenizer.decode(
+        tokenizer.convert_tokens_to_ids(back_tokens),
+        skip_special_tokens=True,
+    )
     print(f"Roundtrip Back (Burmese): {back_burmese_text}")
 
 if __name__ == "__main__":
