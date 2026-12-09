@@ -7,6 +7,10 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
+draft/
+.env
+.gitignore
+
 node_modules
 dist
 dist-ssr
