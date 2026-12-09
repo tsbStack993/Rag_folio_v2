@@ -27,6 +27,8 @@ export type Source = {
   title: string
   page: number
   score: number
+  snippet?: string
+  heading?: string
 }
 
 export type Message = {
@@ -39,3 +41,32 @@ export type Message = {
   createdAt: string
   isStreaming?: boolean
 }
+
+export type StudySummary = {
+  summary: string
+  sources: Source[]
+}
+
+export type StudyQuestion = {
+  question: string
+  options: Record<'A' | 'B' | 'C' | 'D', string>
+  answer: 'A' | 'B' | 'C' | 'D'
+  explanation: string
+  source: StudyCitation
+}
+
+export type StudyFlashcard = {
+  term: string
+  definition: string
+  source: StudyCitation
+}
+
+export type StudyCitation = {
+  id: string
+  title: string
+  page: number
+}
+
+export type StudyQuiz =
+  | { mode: 'mcq'; topic: string | null; questions: StudyQuestion[] }
+  | { mode: 'flashcards'; topic: string | null; flashcards: StudyFlashcard[] }

@@ -3,15 +3,16 @@ import {
   ArrowLeft,
   ArrowUpRight,
   BookOpen,
+  BrainCircuit,
   Clock3,
   LogOut,
   MessageSquareText,
   Plus,
   Search,
-  Sparkles,
 } from 'lucide-react'
 import { useWorkspaceStore } from '../../store/useWorkspaceStore'
 import { ChatWindow } from '../chat/ChatWindow'
+import { StudyTools, type StudyToolsHandle } from './StudyTools'
 
 export function SubjectWorkspace() {
   const currentUser = useWorkspaceStore((state) => state.currentUser)
@@ -26,6 +27,7 @@ export function SubjectWorkspace() {
   const isLoading = useWorkspaceStore((state) => state.isLoading)
   const [isMobileSidebarOpen, setMobileSidebarOpen] = useState(false)
   const endOfListRef = useRef<HTMLDivElement>(null)
+  const studyToolsRef = useRef<StudyToolsHandle>(null)
   const activeIcon = subjects.find((subject) => subject.id === activeSubject?.id)?.slug
 
   useEffect(() => {
@@ -102,6 +104,8 @@ export function SubjectWorkspace() {
           <Plus size={17} /> New Chat <span>⌘ K</span>
         </button>
 
+        <StudyTools ref={studyToolsRef} subjectId={activeSubject.id} />
+
         <div className="history-label"><span>YOUR CONVERSATIONS</span><span>{sessions.length}</span></div>
         <div className="session-list">
           {sessions.length === 0 ? (
@@ -126,7 +130,7 @@ export function SubjectWorkspace() {
 
         <div className="sidebar-bottom">
           <div className="sidebar-plan">
-            <div className="plan-icon"><Sparkles size={15} /></div>
+            <div className="plan-icon"><BrainCircuit size={15} /></div>
             <div><strong>Your study space</strong><span>Private and focused</span></div>
             <ArrowUpRight size={15} />
           </div>
@@ -137,7 +141,15 @@ export function SubjectWorkspace() {
           </div>
         </div>
       </aside>
-      <ChatWindow onOpenSidebar={() => setMobileSidebarOpen(true)} />
+      <ChatWindow
+        onOpenSidebar={() => setMobileSidebarOpen(true)}
+        onOpenQuiz={(topic) => {
+          if (window.matchMedia('(max-width: 900px)').matches) {
+            setMobileSidebarOpen(true)
+          }
+          studyToolsRef.current?.openQuiz(topic)
+        }}
+      />
     </main>
   )
 }

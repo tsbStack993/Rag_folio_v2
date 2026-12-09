@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -6,11 +7,12 @@ import logging
 import os
 import re
 import secrets
+import sys
 import time
 import warnings
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
-from typing import Any, Iterator
+from typing import Any, AsyncIterator, Iterator, Literal
 from uuid import UUID
 
 import httpx
@@ -28,6 +30,11 @@ from psycopg.types.json import Jsonb
 import rag_service
 
 load_dotenv()
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    stream=sys.stdout,
+)
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 if not DATABASE_URL:
@@ -49,6 +56,13 @@ if len(AUTH_SECRET) < 32:
 
 TOKEN_TTL_SECONDS = 60 * 60 * 24 * 7
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+LOCAL_ORIGIN_REGEX = (
+    r"^https?://(?:localhost|127\.0\.0\.1|"
+    r"192\.168(?:\.\d{1,3}){2}|"
+    r"10(?:\.\d{1,3}){3}|"
+    r"172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})"
+    r"(?::\d{1,5})?$"
+)
 
 
 def snake_to_camel(value: Any) -> Any:
@@ -117,8 +131,37 @@ def verify_password(password: str, encoded: str) -> bool:
 
 @contextmanager
 def database() -> Iterator[psycopg.Connection[dict[str, Any]]]:
-    with psycopg.connect(DATABASE_URL, row_factory=dict_row) as connection:
+    # Default to 'prefer' or 'disable' for local development, 
+    # but allow 'require' for production/Neon DB.
+    sslmode = os.getenv("DB_SSLMODE", "prefer")
+    
+    kwargs = {
+        "row_factory": dict_row,
+        "connect_timeout": 5,
+    }
+    if sslmode:
+        kwargs["sslmode"] = sslmode
+
+    with psycopg.connect(DATABASE_URL, **kwargs) as connection:
         yield connection
+
+
+def check_database_connection() -> None:
+    with database() as connection:
+        connection.execute("SELECT 1")
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    try:
+        await asyncio.to_thread(check_database_connection)
+    except Exception:
+        print("[ERROR] Failed to connect to Neon DB", flush=True)
+        logger.exception("Database connectivity check failed during startup")
+    else:
+        print("[SUCCESS] Connected to DB", flush=True)
+        logger.info("Database connectivity check succeeded during startup")
+    yield
 
 
 class Credentials(BaseModel):
@@ -142,6 +185,15 @@ class CreateMessage(BaseModel):
     content: str = Field(min_length=1, max_length=50000)
 
 
+class StudySummaryRequest(BaseModel):
+    topic: str = Field(min_length=1, max_length=300)
+
+
+class StudyQuizRequest(BaseModel):
+    topic: str | None = Field(default=None, max_length=300)
+    mode: Literal["mcq", "flashcards"] = "mcq"
+
+
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
@@ -157,7 +209,7 @@ def current_user_id(
     return decode_token(credentials.credentials)
 
 
-app = FastAPI(title="RAG Workspace API", version="1.0.0")
+app = FastAPI(title="RAG Workspace API", lifespan=lifespan)
 logger = logging.getLogger(__name__)
 origins = list(
     {
@@ -172,10 +224,28 @@ origins = list(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
+    allow_origin_regex=LOCAL_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def log_http_requests(request: Request, call_next):
+    logger.info("Incoming request %s %s", request.method, request.url.path)
+    try:
+        response = await call_next(request)
+    except Exception:
+        logger.exception("Request failed before returning a response")
+        raise
+    logger.info(
+        "Completed request %s %s with status %s",
+        request.method,
+        request.url.path,
+        response.status_code,
+    )
+    return response
 
 
 @app.exception_handler(HTTPException)
@@ -212,6 +282,126 @@ def list_subjects() -> list[dict[str, Any]]:
             """
         ).fetchall()
     return snake_to_camel(rows)
+
+
+async def retrieve_study_chunks(
+    subject_id: UUID,
+    topic: str | None,
+    random_if_no_match: bool = False,
+) -> list[dict[str, Any]]:
+    try:
+        with database() as connection:
+            subject = connection.execute(
+                "SELECT id FROM subjects WHERE id = %s", (subject_id,)
+            ).fetchone()
+            if subject is None:
+                raise HTTPException(status_code=404, detail="Subject not found")
+            if topic is None:
+                chunks = rag_service.retrieve_random_chunks(
+                    connection, str(subject_id), top_k=10
+                )
+                if not chunks:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="No textbook excerpts are available for this subject",
+                    )
+                return chunks
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.exception("Could not verify subject %s for study tools", subject_id)
+        raise HTTPException(
+            status_code=500, detail="Could not access the subject document chunks"
+        ) from error
+
+    try:
+        query_embedding = await rag_service.embed_query(topic)
+    except Exception as error:
+        logger.exception("Study tool query embedding failed for subject %s", subject_id)
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not create a query embedding with Ollama: {error}",
+        ) from error
+
+    try:
+        with database() as connection:
+            chunks = rag_service.retrieve_top_chunks(
+                connection,
+                str(subject_id),
+                query_embedding,
+                query_text=topic,
+                top_k=10,
+            )
+    except Exception as error:
+        logger.exception("Study tool retrieval failed for subject %s", subject_id)
+        raise HTTPException(
+            status_code=500, detail="Could not retrieve subject document chunks"
+        ) from error
+
+    if not chunks and random_if_no_match:
+        try:
+            with database() as connection:
+                chunks = rag_service.retrieve_random_chunks(
+                    connection, str(subject_id), top_k=10
+                )
+        except Exception as error:
+            logger.exception("Random quiz retrieval failed for subject %s", subject_id)
+            raise HTTPException(
+                status_code=500, detail="Could not retrieve subject document chunks"
+            ) from error
+
+    if not chunks:
+        raise HTTPException(
+            status_code=404,
+            detail="No relevant textbook excerpts were found for this topic",
+        )
+    return chunks
+
+
+@app.post("/api/v1/subjects/{subject_id}/summarize")
+async def summarize_subject(
+    subject_id: UUID,
+    request: StudySummaryRequest,
+    user_id: UUID = Depends(current_user_id),
+) -> dict[str, Any]:
+    del user_id
+    topic = request.topic.strip()
+    if not topic:
+        raise HTTPException(status_code=422, detail="Topic or document title cannot be blank")
+    chunks = await retrieve_study_chunks(subject_id, topic)
+    try:
+        summary = await rag_service.generate_study_summary(topic, chunks)
+    except Exception as error:
+        logger.exception("Study summary generation failed for subject %s", subject_id)
+        raise HTTPException(
+            status_code=502, detail=f"Could not generate the study summary with Ollama: {error}"
+        ) from error
+    return snake_to_camel(
+        {
+            "summary": summary,
+            "sources": [citation_from_chunk(chunk) for chunk in chunks],
+        }
+    )
+
+
+@app.post("/api/v1/subjects/{subject_id}/quiz")
+async def generate_subject_quiz(
+    subject_id: UUID,
+    request: StudyQuizRequest,
+    user_id: UUID = Depends(current_user_id),
+) -> dict[str, Any]:
+    del user_id
+    topic = request.topic.strip() if request.topic and request.topic.strip() else None
+    chunks = await retrieve_study_chunks(subject_id, topic, random_if_no_match=True)
+    try:
+        material = await rag_service.generate_study_quiz(topic, chunks, request.mode)
+    except Exception as error:
+        logger.exception("Study quiz generation failed for subject %s", subject_id)
+        raise HTTPException(
+            status_code=502, detail=f"Could not generate study material with Ollama: {error}"
+        ) from error
+    key = "questions" if request.mode == "mcq" else "flashcards"
+    return snake_to_camel({"mode": request.mode, "topic": topic, key: material})
 
 
 @app.post("/api/v1/auth/register", status_code=status.HTTP_201_CREATED)
@@ -376,6 +566,23 @@ def sse_event(payload: dict[str, Any]) -> str:
     )
 
 
+def citation_from_chunk(chunk: dict[str, Any]) -> dict[str, Any]:
+    content = chunk["content"]
+    citation = {
+        key: chunk[key] for key in ("id", "title", "page", "score")
+    }
+    citation["snippet"] = content
+
+    for line in content.splitlines():
+        heading_match = re.match(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", line)
+        if heading_match:
+            heading = heading_match.group(1).strip()
+            if heading:
+                citation["heading"] = heading
+            break
+    return citation
+
+
 @app.post(
     "/api/v1/chats/{session_id}/stream",
     response_class=StreamingResponse,
@@ -395,6 +602,11 @@ async def stream_chat(
     content = request.content.strip()
     if not content:
         raise HTTPException(status_code=422, detail="Message content cannot be blank")
+    if content.casefold().startswith("/quiz"):
+        raise HTTPException(
+            status_code=400,
+            detail="Use the study tools to generate a quiz.",
+        )
 
     with database() as connection:
         session = require_owned_session(connection, session_id, user_id)
@@ -429,8 +641,22 @@ async def stream_chat(
             (content, datetime.now(timezone.utc), session_id),
         )
 
+    history = [
+        {"role": row["sender"], "content": row["content"]}
+        for row in reversed(history_rows)
+    ]
+
     try:
-        query_embedding = await rag_service.embed_query(content)
+        search_query = await rag_service.condense_followup_query(content, history)
+    except Exception as error:
+        logger.exception("Chat query condensation failed for chat session %s", session_id)
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not prepare the chat search query with Ollama: {error}",
+        ) from error
+
+    try:
+        query_embedding = await rag_service.embed_query(search_query)
     except Exception as error:
         logger.exception("Query embedding failed for chat session %s", session_id)
         raise HTTPException(
@@ -441,7 +667,11 @@ async def stream_chat(
     try:
         with database() as connection:
             chunks = rag_service.retrieve_top_chunks(
-                connection, session["subject_id"], query_embedding, top_k=3
+                connection,
+                session["subject_id"],
+                query_embedding,
+                top_k=6,
+                query_text=search_query,
             )
     except Exception as error:
         logger.exception("Vector retrieval failed for chat session %s", session_id)
@@ -450,14 +680,7 @@ async def stream_chat(
             detail=f"Could not retrieve subject document chunks: {error}",
         ) from error
 
-    history = [
-        {"role": row["sender"], "content": row["content"]}
-        for row in reversed(history_rows)
-    ]
-    citations = [
-        {key: chunk[key] for key in ("id", "title", "page", "score")}
-        for chunk in chunks
-    ]
+    citations = [citation_from_chunk(chunk) for chunk in chunks]
     ollama_messages = rag_service.build_messages(content, chunks, history)
     sources_payload = {
         "type": "sources",
@@ -494,6 +717,7 @@ async def stream_chat(
                                 "model": rag_service.OLLAMA_LLM_MODEL,
                                 "retrieved_chunks": len(chunks),
                                 "history_messages": len(history),
+                                "sources": citations,
                             }
                         ),
                     ),
@@ -525,6 +749,7 @@ fastapi_app = app
 app = CORSMiddleware(
     app=fastapi_app,
     allow_origins=origins,
+    allow_origin_regex=LOCAL_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

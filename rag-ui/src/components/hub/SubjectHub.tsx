@@ -2,6 +2,7 @@ import {
   Activity,
   ArrowRight,
   ArrowUpRight,
+  BrainCircuit,
   Cloud,
   Code2,
   Cpu,
@@ -39,6 +40,8 @@ export function SubjectHub() {
   const isLoading = useWorkspaceStore((state) => state.isLoading)
   const firstName = currentUser?.email.split('@')[0] ?? 'there'
 
+  { console.log("Active subjects:", subjects) }
+  { console.log("ThemeToggle definition:", ThemeToggle) }
   return (
     <main className="hub-page">
       <header className="topbar">
@@ -58,7 +61,7 @@ export function SubjectHub() {
 
       <section className="hub-content">
         <div className="hub-heading">
-          <div className="section-kicker"><Sparkles size={14} /> YOUR LEARNING SPACE</div>
+          <div className="section-kicker"><BrainCircuit size={15} /> YOUR LEARNING SPACE</div>
           <h1>Select a Knowledge Base<br /><span>Workspace</span></h1>
           <p>Choose a subject and pick up where curiosity takes you.</p>
           <div className="subject-count"><span className="count-dot" /> {subjects.length} curated knowledge bases</div>
@@ -67,8 +70,8 @@ export function SubjectHub() {
         {error && <p className="api-error" role="alert">{error}</p>}
         <div className="subject-grid">
           {subjects.map((subject, index) => {
-            const Icon = subjectIcons[subject.slug]
-            const chats = sessionHistory.filter((session) => session.subjectId === subject.id).length
+            // Inside SubjectHub component render loop:
+            const Icon = subjectIcons[subject.slug] || Sparkles; const chats = sessionHistory.filter((session) => session.subjectId === subject.id).length
             return (
               <article className={`subject-card tone-${subjectTones[subject.slug]}`} key={subject.id}>
                 <div className="subject-card-top">

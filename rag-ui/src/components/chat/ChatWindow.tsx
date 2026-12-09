@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import {
   ArrowDown,
   ArrowUp,
@@ -11,16 +11,17 @@ import {
   LoaderCircle,
   MessageSquare,
   Menu,
-  Sparkles,
   Square,
   Waves,
   Cloud,
   Code2,
+  BrainCircuit,
+  X,
 } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { useWorkspaceStore } from '../../store/useWorkspaceStore'
-import type { Message } from '../../types/workspace'
+import type { Message, Source } from '../../types/workspace'
 import { ThemeToggle } from '../ThemeToggle'
 
 const suggestionsBySlug: Record<string, string[]> = {
@@ -61,27 +62,77 @@ const subjectIconMap: Record<string, typeof Cpu> = {
 
 function SourceAccordion({ message }: { message: Message }) {
   const [isOpen, setIsOpen] = useState(false)
+  const [previewSource, setPreviewSource] = useState<Source | null>(null)
+
+  useEffect(() => {
+    if (!previewSource) return
+    const closeOnEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') setPreviewSource(null)
+    }
+    window.addEventListener('keydown', closeOnEscape)
+    return () => window.removeEventListener('keydown', closeOnEscape)
+  }, [previewSource])
+
   if (!message.sources.length) return null
 
   return (
-    <div className="sources">
-      <button className="sources-toggle" onClick={() => setIsOpen((open) => !open)} aria-expanded={isOpen}>
-        <span className="sources-toggle-icon"><FileText size={14} /></span>
-        <span>Retrieved sources <b>{message.sources.length}</b></span>
-        <ChevronDown className={isOpen ? 'chevron-open' : ''} size={15} />
-      </button>
-      {isOpen && (
-        <div className="sources-list">
-          {message.sources.map((source) => (
-            <div className="source-row" key={source.id ?? `${source.title}-${source.page}`}>
-              <div className="source-file-icon"><FileText size={15} /></div>
-              <div className="source-info"><strong>{source.title}</strong><span>Page {source.page}</span></div>
-              <span className="source-score">{Math.round(source.score * 100)}%</span>
+    <>
+      <div className="sources">
+        <button className="sources-toggle" onClick={() => setIsOpen((open) => !open)} aria-expanded={isOpen}>
+          <span className="sources-toggle-icon"><FileText size={14} /></span>
+          <span>Retrieved sources <b>{message.sources.length}</b></span>
+          <ChevronDown className={isOpen ? 'chevron-open' : ''} size={15} />
+        </button>
+        {isOpen && (
+          <div className="sources-list">
+            {message.sources.map((source) => (
+              <button
+                className="source-row"
+                key={source.id ?? `${source.title}-${source.page}`}
+                type="button"
+                onClick={() => setPreviewSource(source)}
+                aria-label={`Preview ${source.title}, page ${source.page}`}
+              >
+                <span className="source-file-icon"><FileText size={15} /></span>
+                <span className="source-info"><strong>{source.title}</strong><span>Page {source.page}</span></span>
+                <span className="source-score">{Math.round(source.score * 100)}%</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+      {previewSource && (
+        <div
+          className="source-preview-backdrop"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setPreviewSource(null)
+          }}
+        >
+          <section
+            className="source-preview-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="source-preview-heading"
+          >
+            <header className="source-preview-header">
+              <span>Source preview</span>
+              <button type="button" onClick={() => setPreviewSource(null)} aria-label="Close source preview">
+                <X size={17} />
+              </button>
+            </header>
+            <p className="source-preview-title">{previewSource.title}</p>
+            <h2 id="source-preview-heading">{previewSource.heading || previewSource.title}</h2>
+            <div className="source-preview-meta">
+              <span>Page {previewSource.page}</span>
+              <span>Relevance {Math.round(previewSource.score * 100)}%</span>
             </div>
-          ))}
+            <div className="source-preview-snippet">
+              {previewSource.snippet ?? 'No excerpt available.'}
+            </div>
+          </section>
         </div>
       )}
-    </div>
+    </>
   )
 }
 
@@ -97,7 +148,7 @@ function ChatMessage({ message }: { message: Message }) {
 
   return (
     <article className={`message-row ${isUser ? 'message-user' : 'message-assistant'}`}>
-      {!isUser && <div className="assistant-avatar"><Sparkles size={15} /></div>}
+      {!isUser && <div className="assistant-avatar"><BrainCircuit size={15} /></div>}
       <div className="message-content-wrap">
         {!isUser && <div className="message-author">Folio <span>·</span> Assistant</div>}
         <div className={`message-bubble ${isUser ? 'user-bubble' : 'assistant-bubble'}`}>
@@ -136,7 +187,13 @@ function ChatMessage({ message }: { message: Message }) {
   )
 }
 
-export function ChatWindow({ onOpenSidebar }: { onOpenSidebar: () => void }) {
+export function ChatWindow({
+  onOpenSidebar,
+  onOpenQuiz,
+}: {
+  onOpenSidebar: () => void
+  onOpenQuiz: (topic: string) => void
+}) {
   const activeSubject = useWorkspaceStore((state) => state.activeSubject)
   const activeSessionId = useWorkspaceStore((state) => state.activeSessionId)
   const sessions = useWorkspaceStore((state) => state.sessions)
@@ -176,6 +233,13 @@ export function ChatWindow({ onOpenSidebar }: { onOpenSidebar: () => void }) {
   const submit = async (event?: FormEvent<HTMLFormElement>) => {
     event?.preventDefault()
     if (!input.trim() || isStreaming || isSending || isLoading) return
+    const quizCommand = /^\/quizz?(?:\s+([\s\S]*))?$/i.exec(input.trim())
+    if (quizCommand) {
+      onOpenQuiz((quizCommand[1] ?? '').trim())
+      setInput('')
+      if (textareaRef.current) textareaRef.current.style.height = 'auto'
+      return
+    }
     if (await sendMessage(input)) {
       setInput('')
       if (textareaRef.current) textareaRef.current.style.height = 'auto'
@@ -273,7 +337,7 @@ export function ChatWindow({ onOpenSidebar }: { onOpenSidebar: () => void }) {
       <footer className={`composer-area ${messages.length === 0 ? 'composer-welcome' : ''}`}>
         {messages.length > 0 && (
           <div className="composer-suggestions">
-            <Sparkles size={13} />
+            <BrainCircuit size={15} />
             {suggestions?.slice(0, 2).map((suggestion) => (
               <button key={suggestion} disabled={isStreaming || isSending || isLoading} onClick={() => setInput(suggestion)}>{suggestion}</button>
             ))}

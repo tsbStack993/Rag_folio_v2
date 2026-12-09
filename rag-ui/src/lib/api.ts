@@ -1,4 +1,12 @@
-import type { ChatSession, Message, Source, Subject, User } from '../types/workspace'
+import type {
+  ChatSession,
+  Message,
+  Source,
+  StudyQuiz,
+  StudySummary,
+  Subject,
+  User,
+} from '../types/workspace'
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000').replace(/\/$/, '')
 
@@ -26,6 +34,8 @@ const isSource = (value: unknown): value is Source =>
   && typeof value.page === 'number'
   && typeof value.score === 'number'
   && (value.id === undefined || typeof value.id === 'string')
+  && (value.snippet === undefined || typeof value.snippet === 'string')
+  && (value.heading === undefined || typeof value.heading === 'string')
 
 const isMessage = (value: unknown): value is Message =>
   isRecord(value)
@@ -100,6 +110,23 @@ export const api = {
     ),
   messages: (accessToken: string, sessionId: string) =>
     request<Message[]>(`/api/v1/chat-sessions/${encodeURIComponent(sessionId)}/messages`, {}, accessToken),
+  summarizeSubject: (accessToken: string, subjectId: string, topic: string) =>
+    request<StudySummary>(
+      `/api/v1/subjects/${encodeURIComponent(subjectId)}/summarize`,
+      { method: 'POST', body: JSON.stringify({ topic }) },
+      accessToken,
+    ),
+  generateStudyQuiz: (
+    accessToken: string,
+    subjectId: string,
+    topic: string | null,
+    mode: 'mcq' | 'flashcards',
+  ) =>
+    request<StudyQuiz>(
+      `/api/v1/subjects/${encodeURIComponent(subjectId)}/quiz`,
+      { method: 'POST', body: JSON.stringify({ topic, mode }) },
+      accessToken,
+    ),
   createMessage: (accessToken: string, sessionId: string, content: string) =>
     request<Message>(
       `/api/v1/chat-sessions/${encodeURIComponent(sessionId)}/messages`,
