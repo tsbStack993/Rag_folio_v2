@@ -1,1 +1,3 @@
 rag-backend/models/
+.pytest_cache/
+.gitignore
