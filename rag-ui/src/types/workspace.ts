@@ -5,6 +5,11 @@ export type Subject = {
   description: string | null
   vectorCollectionName: string
   createdAt: string
+  chunkCount?: number
+  documentCount?: number
+  hasIndexedDocuments?: boolean
+  indexedDocumentTitles?: string[]
+  indexedHeadings?: string[]
 }
 
 export type User = {
@@ -24,9 +29,10 @@ export type ChatSession = {
 
 export type Source = {
   id?: string
-  title: string
-  page: number
-  score: number
+  title?: string
+  page?: number
+  score?: number
+  excerpt?: string
   snippet?: string
   heading?: string
 }

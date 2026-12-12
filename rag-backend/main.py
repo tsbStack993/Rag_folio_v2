@@ -277,9 +277,63 @@ def list_subjects() -> list[dict[str, Any]]:
     with database() as connection:
         rows = connection.execute(
             """
-            SELECT id, name, slug, vector_collection_name, description, created_at
-            FROM subjects
-            ORDER BY name
+            SELECT
+                subject.id,
+                subject.name,
+                subject.slug,
+                subject.vector_collection_name,
+                subject.description,
+                subject.created_at,
+                COALESCE(source_metadata.chunk_count, 0) AS chunk_count,
+                COALESCE(source_metadata.document_count, 0) AS document_count,
+                COALESCE(source_metadata.has_indexed_documents, FALSE) AS has_indexed_documents,
+                COALESCE(source_metadata.indexed_document_titles, ARRAY[]::text[])
+                    AS indexed_document_titles,
+                COALESCE(source_metadata.indexed_headings, ARRAY[]::text[])
+                    AS indexed_headings
+            FROM subjects AS subject
+            LEFT JOIN LATERAL (
+                SELECT
+                    COUNT(*) AS chunk_count,
+                    COUNT(DISTINCT COALESCE(
+                        NULLIF(BTRIM(metadata->>'document_title'), ''),
+                        NULLIF(BTRIM(metadata->>'title'), '')
+                    )) AS document_count,
+                    COUNT(*) > 0 AS has_indexed_documents,
+                    ARRAY(
+                        SELECT title
+                        FROM (
+                            SELECT DISTINCT COALESCE(
+                                NULLIF(BTRIM(metadata->>'document_title'), ''),
+                                NULLIF(BTRIM(metadata->>'title'), '')
+                            ) AS title
+                            FROM subject_document_chunks
+                            WHERE subject_id = subject.id
+                        ) AS titles
+                        WHERE title IS NOT NULL
+                        ORDER BY title
+                        LIMIT 5
+                    ) AS indexed_document_titles,
+                    ARRAY(
+                        SELECT heading
+                        FROM (
+                            SELECT DISTINCT BTRIM(match[1]) AS heading
+                            FROM subject_document_chunks AS chunks
+                            CROSS JOIN LATERAL regexp_matches(
+                                chunks.content,
+                                '^[[:space:]]*#{1,3}[[:space:]]+([^[:cntrl:]]+)',
+                                'gm'
+                            ) AS match
+                            WHERE chunks.subject_id = subject.id
+                        ) AS headings
+                        WHERE heading <> ''
+                        ORDER BY heading
+                        LIMIT 8
+                    ) AS indexed_headings
+                FROM subject_document_chunks
+                WHERE subject_id = subject.id
+            ) AS source_metadata ON TRUE
+            ORDER BY subject.name
             """
         ).fetchall()
     return snake_to_camel(rows)

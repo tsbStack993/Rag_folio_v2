@@ -1,3 +1,4 @@
+import inspect
 import re
 import threading
 from typing import Any
@@ -5,6 +6,44 @@ from typing import Any
 MODEL_NAME = "facebook/nllb-200-distilled-600M"
 OUTPUT_DIR = "./models/nllb-200-600m-int8"
 MAX_INPUT_TOKENS = 500
+PROTECTED_TERMS = (
+    "off-premise hosting",
+    "Code2Cloud",
+    "CollabNet",
+    "Subversion",
+    "Hypervisor",
+    "Hypervisors",
+    "Cloud OS",
+    "Tasktop",
+    "Guest OS",
+    "TransOS",
+    "IaaS",
+    "PaaS",
+    "SaaS",
+    "ADE",
+    "git",
+)
+_CAPITALIZED_PHRASE = r"\b[A-Z][A-Za-z0-9.+/#-]*(?:\s+[A-Z][A-Za-z0-9.+/#-]*)+\b"
+_ACRONYM = r"\b[A-Z]{2,}[A-Z0-9]*(?:s)?(?:[-_][A-Z0-9]+)*\b"
+_CODE_IDENTIFIER = (
+    r"\b(?:[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+|"
+    r"[a-z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*)\b"
+)
+_PROTECTED_TERM_PATTERN = re.compile(
+    "|".join(
+        [
+            r"`[^`\n]+`",
+            *(
+                rf"(?<![A-Za-z0-9_])(?i:{re.escape(term)})(?![A-Za-z0-9_])"
+                for term in sorted(PROTECTED_TERMS, key=len, reverse=True)
+            ),
+            _CAPITALIZED_PHRASE,
+            _ACRONYM,
+            _CODE_IDENTIFIER,
+        ]
+    )
+)
+_TERM_PLACEHOLDER_PATTERN = re.compile(r"(\[\[TERM_\d+\]\])")
 
 _model_lock = threading.RLock()
 _tokenizer: Any | None = None
@@ -102,10 +141,30 @@ def _translate(text: str, source_language: str, target_language: str) -> str:
                 source_tokens = tokenizer.convert_ids_to_tokens(
                     tokenizer.encode(segment)
                 )
+                decode_options = {
+                    "no_repeat_ngram_size": 3,
+                    "repetition_penalty": 1.2,
+                }
+                try:
+                    parameters = inspect.signature(
+                        translator.translate_batch
+                    ).parameters
+                except (TypeError, ValueError):
+                    parameters = None
+                if parameters is not None and not any(
+                    parameter.kind == inspect.Parameter.VAR_KEYWORD
+                    for parameter in parameters.values()
+                ):
+                    decode_options = {
+                        name: value
+                        for name, value in decode_options.items()
+                        if name in parameters
+                    }
                 results = translator.translate_batch(
                     [source_tokens],
                     target_prefix=[[target_language]],
                     beam_size=4,
+                    **decode_options,
                 )
                 translated_tokens = results[0].hypotheses[0][1:]
                 translated_segments.append(
@@ -123,4 +182,46 @@ def translate_my_to_en(text: str) -> str:
 
 
 def translate_en_to_my(text: str) -> str:
-    return _translate(text, "eng_Latn", "mya_Mymr")
+    protected_terms: list[tuple[str, str]] = []
+    next_index = 0
+
+    def replace_term(match: re.Match[str]) -> str:
+        nonlocal next_index
+        placeholder = f"[[TERM_{next_index}]]"
+        while placeholder in text:
+            next_index += 1
+            placeholder = f"[[TERM_{next_index}]]"
+        protected_terms.append((placeholder, match.group(0)))
+        next_index += 1
+        return placeholder
+
+    masked_text = _PROTECTED_TERM_PATTERN.sub(replace_term, text)
+    translated_parts: list[str] = []
+    for part in _TERM_PLACEHOLDER_PATTERN.split(masked_text):
+        if not part:
+            continue
+        if _TERM_PLACEHOLDER_PATTERN.fullmatch(part):
+            translated_parts.append(part)
+            continue
+
+        leading = part[: len(part) - len(part.lstrip())]
+        trailing = part[len(part.rstrip()) :]
+        body = part.strip()
+        translated_parts.append(
+            leading
+            + (
+                _translate(body, "eng_Latn", "mya_Mymr")
+                if body
+                else ""
+            )
+            + trailing
+        )
+
+    translated = "".join(translated_parts)
+    for placeholder, term in protected_terms:
+        if translated.count(placeholder) != 1:
+            raise RuntimeError(
+                f"NLLB did not preserve technical-term placeholder {placeholder}."
+            )
+        translated = translated.replace(placeholder, term, 1)
+    return translated

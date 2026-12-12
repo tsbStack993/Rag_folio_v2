@@ -99,6 +99,10 @@ class ApiHelpersTest(unittest.TestCase):
             payload["sources"][0]["snippet"],
             "Lead text.\n## IaaS audience\nMore detail.\n### Later heading",
         )
+        self.assertEqual(payload["sources"][0]["id"], str(source["id"]))
+        self.assertEqual(payload["sources"][0]["title"], "Cloud textbook")
+        self.assertEqual(payload["sources"][0]["page"], 7)
+        self.assertEqual(payload["sources"][0]["score"], 0.25)
         self.assertEqual(payload["sources"][0]["heading"], "IaaS audience")
 
     def test_api_exposes_requested_resource_endpoints(self) -> None:
@@ -124,6 +128,38 @@ class ApiHelpersTest(unittest.TestCase):
                 "content"
             ],
         )
+
+    def test_subjects_include_indexed_document_topics_for_prompt_suggestions(self) -> None:
+        subject_id = uuid4()
+        connection = MagicMock()
+        connection.execute.return_value.fetchall.return_value = [
+            {
+                "id": subject_id,
+                "name": "Cloud Technology",
+                "slug": "cloud-technology",
+                "vector_collection_name": "cloud",
+                "description": None,
+                "created_at": datetime.now(timezone.utc),
+                "chunk_count": 1_004,
+                "document_count": 1,
+                "has_indexed_documents": True,
+                "indexed_document_titles": ["Cloud textbook.pdf"],
+                "indexed_headings": ["Cloud service models"],
+            }
+        ]
+        database_context = MagicMock()
+        database_context.__enter__.return_value = connection
+        database_context.__exit__.return_value = False
+
+        with patch("main.database", return_value=database_context):
+            subjects = main.list_subjects()
+
+        self.assertEqual(subjects[0]["chunkCount"], 1_004)
+        self.assertEqual(subjects[0]["documentCount"], 1)
+        self.assertTrue(subjects[0]["hasIndexedDocuments"])
+        self.assertEqual(subjects[0]["indexedDocumentTitles"], ["Cloud textbook.pdf"])
+        self.assertEqual(subjects[0]["indexedHeadings"], ["Cloud service models"])
+        self.assertIn("subject_document_chunks", connection.execute.call_args.args[0])
 
     def test_summarize_endpoint_returns_structured_markdown_for_subject_chunks(self) -> None:
         subject_id = uuid4()
@@ -168,8 +204,13 @@ class ApiHelpersTest(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200, response.text)
         payload = response.json()
-        self.assertIn("## Key Concepts", payload["summary"])
-        self.assertIn("## Common Use Cases", payload["summary"])
+        for heading in (
+            "## Key Concepts",
+            "## Core Definitions",
+            "## Architecture Highlights",
+            "## Common Use Cases",
+        ):
+            self.assertIn(heading, payload["summary"])
         self.assertEqual(payload["sources"][0]["title"], "Cloud textbook")
         retrieve.assert_called_once_with(
             connection,
@@ -897,24 +938,67 @@ class RagServiceStudyTest(unittest.IsolatedAsyncioTestCase):
             ),
             items,
         )
+        for key in ("flashcards", "cards", "items"):
+            with self.subTest(key=key):
+                self.assertEqual(
+                    rag_service._parse_study_array(
+                        json.dumps({key: items}),
+                        expected_count=1,
+                        item_name="flashcards",
+                    ),
+                    items,
+                )
 
-    async def test_study_summary_uses_qwen_and_revision_sections(self) -> None:
-        summary = (
-            "# Topic\n## Key Concepts\nConcepts\n## Core Definitions\nDefinitions"
-            "\n## Architecture Highlights\nArchitecture"
-            "\n## Common Use Cases\nUse cases"
-        )
-        client = self.make_client(summary)
+    async def test_study_summary_uses_structured_qwen_output_and_formats_markdown(self) -> None:
+        summary = {
+            "key_concepts": ["Concept from the excerpt."],
+            "core_definitions": ["Definition from the excerpt."],
+            "architecture_highlights": ["Architecture from the excerpt."],
+            "common_use_cases": ["Use case from the excerpt."],
+        }
+        client = self.make_client(json.dumps(summary))
         chunks = [{"title": "Lecture", "page": 3, "content": "Textbook excerpt."}]
         with patch("rag_service.httpx.AsyncClient", return_value=client):
             result = await rag_service.generate_study_summary("Topic", chunks)
 
-        self.assertIn("## Architecture Highlights", result)
+        self.assertEqual(
+            result,
+            "# Topic\n\n## Key Concepts\n- Concept from the excerpt.\n\n"
+            "## Core Definitions\n- Definition from the excerpt.\n\n"
+            "## Architecture Highlights\n- Architecture from the excerpt.\n\n"
+            "## Common Use Cases\n- Use case from the excerpt.",
+        )
         payload = client.post.await_args.kwargs["json"]
         self.assertEqual(payload["model"], "qwen2.5:3b")
-        self.assertEqual(payload["options"]["temperature"], 0.3)
-        self.assertEqual(payload["options"]["num_ctx"], 8192)
+        self.assertEqual(
+            payload["format"],
+            rag_service.StudySummarySchema.model_json_schema(),
+        )
+        self.assertEqual(
+            payload["options"],
+            {"num_ctx": 8192, "temperature": 0.1},
+        )
+        self.assertIn("Ground every item strictly in the excerpts", payload["messages"][0]["content"])
+        self.assertIn("never invent outside facts", payload["messages"][0]["content"])
         self.assertIn("[Source 1: Lecture, p. 3]\nTextbook excerpt.", payload["messages"][1]["content"])
+
+    async def test_study_summary_fills_empty_sections_with_grounded_fallback(self) -> None:
+        summary = {
+            "key_concepts": [],
+            "core_definitions": ["Supported definition."],
+            "architecture_highlights": [],
+            "common_use_cases": [],
+        }
+        client = self.make_client(json.dumps(summary))
+        chunks = [{"title": "Lecture", "page": 3, "content": "Textbook excerpt."}]
+        with patch("rag_service.httpx.AsyncClient", return_value=client):
+            result = await rag_service.generate_study_summary("Topic", chunks)
+
+        fallback = "Not specified in the retrieved excerpts."
+        self.assertIn(f"## Key Concepts\n{fallback}", result)
+        self.assertIn("## Core Definitions\n- Supported definition.", result)
+        self.assertIn(f"## Architecture Highlights\n{fallback}", result)
+        self.assertIn(f"## Common Use Cases\n{fallback}", result)
 
     async def test_study_quiz_uses_schema_for_five_cited_mcqs(self) -> None:
         questions = [
@@ -1033,7 +1117,14 @@ class RagServiceStudyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result[0]["source"]["id"], "chunk-123")
         payload = client.post.await_args.kwargs["json"]
         self.assertEqual(payload["options"]["temperature"], 0.2)
-        self.assertEqual(payload["format"], "json")
+        flashcards_schema = payload["format"]
+        self.assertEqual(flashcards_schema["type"], "object")
+        self.assertEqual(flashcards_schema["required"], ["flashcards"])
+        self.assertEqual(flashcards_schema["properties"]["flashcards"]["minItems"], 5)
+        self.assertEqual(flashcards_schema["properties"]["flashcards"]["maxItems"], 5)
+        self.assertFalse(
+            flashcards_schema["properties"]["flashcards"]["items"]["additionalProperties"]
+        )
 
 
 if __name__ == "__main__":

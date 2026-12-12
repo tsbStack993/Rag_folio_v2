@@ -1,3 +1,13 @@
 rag-backend/models/
 .pytest_cache/
 .gitignore
+models/
+# Virtual environments
+venv/
+**/venv/
+
+# Large model weights / binaries
+models/
+**/models/
+*.bin
+*.dll

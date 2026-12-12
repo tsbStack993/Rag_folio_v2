@@ -2,6 +2,7 @@ import type {
   ChatSession,
   Message,
   Source,
+  StudyFlashcard,
   StudyQuiz,
   StudySummary,
   Subject,
@@ -30,10 +31,11 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 const isSource = (value: unknown): value is Source =>
   isRecord(value)
-  && typeof value.title === 'string'
-  && typeof value.page === 'number'
-  && typeof value.score === 'number'
+  && (value.title === undefined || typeof value.title === 'string')
+  && (value.page === undefined || typeof value.page === 'number')
+  && (value.score === undefined || typeof value.score === 'number')
   && (value.id === undefined || typeof value.id === 'string')
+  && (value.excerpt === undefined || typeof value.excerpt === 'string')
   && (value.snippet === undefined || typeof value.snippet === 'string')
   && (value.heading === undefined || typeof value.heading === 'string')
 
@@ -47,6 +49,15 @@ const isMessage = (value: unknown): value is Message =>
   && value.sources.every(isSource)
   && isRecord(value.ragMetadata)
   && typeof value.createdAt === 'string'
+
+const isStudyFlashcard = (value: unknown): value is StudyFlashcard =>
+  isRecord(value)
+  && typeof value.term === 'string'
+  && typeof value.definition === 'string'
+  && isRecord(value.source)
+  && typeof value.source.id === 'string'
+  && typeof value.source.title === 'string'
+  && typeof value.source.page === 'number'
 
 async function request<T>(
   path: string,
@@ -116,17 +127,31 @@ export const api = {
       { method: 'POST', body: JSON.stringify({ topic }) },
       accessToken,
     ),
-  generateStudyQuiz: (
+  generateStudyQuiz: async (
     accessToken: string,
     subjectId: string,
     topic: string | null,
     mode: 'mcq' | 'flashcards',
-  ) =>
-    request<StudyQuiz>(
-      `/api/v1/subjects/${encodeURIComponent(subjectId)}/quiz`,
-      { method: 'POST', body: JSON.stringify({ topic, mode }) },
-      accessToken,
-    ),
+  ) => {
+    const path = `/api/v1/subjects/${encodeURIComponent(subjectId)}/quiz`
+    const options = { method: 'POST', body: JSON.stringify({ topic, mode }) }
+    if (mode === 'mcq') return request<StudyQuiz>(path, options, accessToken)
+
+    const payload: unknown = await request(path, options, accessToken)
+    if (!isRecord(payload) || payload.mode !== 'flashcards') {
+      throw new ApiError('The API returned invalid flashcards', 502)
+    }
+    const flashcards = [payload.flashcards, payload.cards, payload.items].find(
+      (candidate): candidate is StudyFlashcard[] =>
+        Array.isArray(candidate) && candidate.length > 0 && candidate.every(isStudyFlashcard),
+    )
+    if (!flashcards) throw new ApiError('The API returned invalid flashcards', 502)
+    return {
+      mode: 'flashcards' as const,
+      topic: typeof payload.topic === 'string' ? payload.topic : null,
+      flashcards,
+    }
+  },
   createMessage: (accessToken: string, sessionId: string, content: string) =>
     request<Message>(
       `/api/v1/chat-sessions/${encodeURIComponent(sessionId)}/messages`,

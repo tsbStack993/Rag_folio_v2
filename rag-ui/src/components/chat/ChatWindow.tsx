@@ -21,35 +21,101 @@ import {
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { useWorkspaceStore } from '../../store/useWorkspaceStore'
-import type { Message, Source } from '../../types/workspace'
+import type { Message, Source, Subject } from '../../types/workspace'
 import { ThemeToggle } from '../ThemeToggle'
 
-const suggestionsBySlug: Record<string, string[]> = {
-  'embedded-system': [
-    'Explain RTOS task scheduling vs interrupts',
-    'How does a UART interface work?',
-    'When should I use an RTOS?',
-  ],
-  'cloud-technology': [
-    'Explain containers vs virtual machines',
-    'How does Kubernetes scale a service?',
-    'What is a cloud availability zone?',
-  ],
-  'digital-image-processing': [
-    'How does a Gaussian blur work?',
-    'Explain image segmentation techniques',
-    'What is the frequency domain?',
-  ],
-  'digital-signal-processing': [
-    'Explain the FFT in simple terms',
-    'How do FIR and IIR filters differ?',
-    'What is a z-transform used for?',
-  ],
-  'software-engineering': [
-    'Explain the SOLID principles',
-    'How do I choose an architecture pattern?',
-    'What makes a useful unit test?',
-  ],
+const buildSourceSuggestions = (subject: Subject | null): string[] => {
+  if (
+    !subject
+    || !(
+      subject.hasIndexedDocuments
+      || (subject.chunkCount ?? 0) > 0
+      || (subject.documentCount ?? 0) > 0
+    )
+  ) return []
+
+  const topics = [...new Set([
+    ...(subject.indexedHeadings ?? []),
+    ...(subject.indexedDocumentTitles ?? []),
+  ].map((topic) => topic.trim()).filter(Boolean))]
+  if (topics.length === 0) {
+    return [
+      'What are the key ideas in my indexed study sources?',
+      'Summarize the main points covered in my study sources.',
+      'What should I remember from my uploaded study sources?',
+    ]
+  }
+
+  return [
+    `What does "${topics[0]}" explain?`,
+    `Summarize the key ideas in "${topics[1] ?? topics[0]}".`,
+    `What should I remember about "${topics[2] ?? topics[0]}"?`,
+  ]
+}
+
+const cleanHeading = (heading?: string) =>
+  heading?.replace(/^\s{0,3}#{1,6}\s*/, '').replace(/\s+#+\s*$/, '').trim() ?? ''
+
+const sourceHeading = (source: Source) =>
+  cleanHeading(source.heading) || source.title?.trim() || source.id || 'Retrieved source'
+
+const normalizeQuestion = (question: string) =>
+  question.toLocaleLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+
+const buildFollowUpSuggestions = (
+  subject: Subject | null,
+  messages: Message[],
+  starterSuggestions: string[],
+): string[] => {
+  const latestAnswer = [...messages]
+    .reverse()
+    .find((message) => message.sender === 'assistant' && !message.isStreaming && message.content.trim())
+  if (!latestAnswer) return []
+
+  const topics: string[] = []
+  const addTopic = (value?: string) => {
+    const topic = cleanHeading(value)
+    if (topic && !topics.some((existing) => normalizeQuestion(existing) === normalizeQuestion(topic))) {
+      topics.push(topic)
+    }
+  }
+
+  for (const source of latestAnswer.sources) {
+    addTopic(source.heading)
+    const excerpt = source.excerpt ?? source.snippet ?? ''
+    for (const line of excerpt.split(/\r?\n/)) {
+      addTopic(line.match(/^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/)?.[1])
+    }
+  }
+  for (const line of latestAnswer.content.split(/\r?\n/)) {
+    addTopic(line.match(/^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/)?.[1])
+  }
+  if (topics.length === 0) {
+    for (const source of latestAnswer.sources) addTopic(source.title)
+  }
+  if (topics.length === 0) {
+    for (const topic of [...(subject?.indexedHeadings ?? []), ...(subject?.indexedDocumentTitles ?? [])]) {
+      addTopic(topic)
+    }
+  }
+  if (topics.length === 0) return []
+
+  const candidates = [
+    ...(topics.length > 1 ? [`How are "${topics[0]}" and "${topics[1]}" related?`] : []),
+    ...topics.map((topic) => `What evidence in the source supports "${topic}"?`),
+    ...topics.map((topic) => `What details about "${topic}" should I remember?`),
+  ]
+  const excludedQuestions = new Set([
+    ...starterSuggestions,
+    ...messages.filter((message) => message.sender === 'user').map((message) => message.content),
+  ].map(normalizeQuestion))
+  const seen = new Set<string>()
+  return candidates.filter((candidate) => {
+    const normalized = normalizeQuestion(candidate)
+    if (!normalized || excludedQuestions.has(normalized) || seen.has(normalized)) return false
+    seen.add(normalized)
+    return true
+  }).slice(0, 2)
 }
 
 const subjectIconMap: Record<string, typeof Cpu> = {
@@ -85,19 +151,29 @@ function SourceAccordion({ message }: { message: Message }) {
         </button>
         {isOpen && (
           <div className="sources-list">
-            {message.sources.map((source) => (
-              <button
-                className="source-row"
-                key={source.id ?? `${source.title}-${source.page}`}
-                type="button"
-                onClick={() => setPreviewSource(source)}
-                aria-label={`Preview ${source.title}, page ${source.page}`}
-              >
-                <span className="source-file-icon"><FileText size={15} /></span>
-                <span className="source-info"><strong>{source.title}</strong><span>Page {source.page}</span></span>
-                <span className="source-score">{Math.round(source.score * 100)}%</span>
-              </button>
-            ))}
+            {message.sources.map((source, index) => {
+              const heading = sourceHeading(source)
+              const metadata = [
+                source.title?.trim(),
+                source.page != null ? `Page ${source.page}` : null,
+              ].filter(Boolean).join(' · ')
+              return (
+                <button
+                  className="source-row"
+                  key={source.id ?? `${source.title ?? 'source'}-${source.page ?? index}-${index}`}
+                  type="button"
+                  onClick={() => setPreviewSource(source)}
+                  aria-label={`Preview ${heading}${source.page != null ? `, page ${source.page}` : ''}`}
+                >
+                  <span className="source-file-icon"><FileText size={15} /></span>
+                  <span className="source-info">
+                    <strong>{heading}</strong>
+                    {metadata && <span>{metadata}</span>}
+                  </span>
+                  {source.score != null && <span className="source-score">{Math.round(source.score * 100)}%</span>}
+                </button>
+              )
+            })}
           </div>
         )}
       </div>
@@ -120,14 +196,14 @@ function SourceAccordion({ message }: { message: Message }) {
                 <X size={17} />
               </button>
             </header>
-            <p className="source-preview-title">{previewSource.title}</p>
-            <h2 id="source-preview-heading">{previewSource.heading || previewSource.title}</h2>
+            <p className="source-preview-title">{previewSource.title || previewSource.id || 'Retrieved source'}</p>
+            <h2 id="source-preview-heading">{sourceHeading(previewSource)}</h2>
             <div className="source-preview-meta">
-              <span>Page {previewSource.page}</span>
-              <span>Relevance {Math.round(previewSource.score * 100)}%</span>
+              {previewSource.page != null && <span>Page {previewSource.page}</span>}
+              {previewSource.score != null && <span>Relevance {Math.round(previewSource.score * 100)}%</span>}
             </div>
             <div className="source-preview-snippet">
-              {previewSource.snippet ?? 'No excerpt available.'}
+              {previewSource.excerpt ?? previewSource.snippet ?? 'No excerpt available.'}
             </div>
           </section>
         </div>
@@ -210,7 +286,8 @@ export function ChatWindow({
   const isAtBottomRef = useRef(true)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const activeSession = sessions.find((session) => session.id === activeSessionId)
-  const suggestions = activeSubject ? suggestionsBySlug[activeSubject.slug] : []
+  const suggestions = buildSourceSuggestions(activeSubject)
+  const followUpSuggestions = buildFollowUpSuggestions(activeSubject, messages, suggestions)
   const SubjectIcon = activeSubject ? subjectIconMap[activeSubject.slug] : Cpu
 
   useLayoutEffect(() => {
@@ -304,20 +381,26 @@ export function ChatWindow({
             <h1>Let’s make sense<br />of <span>something.</span></h1>
             <p>Start a conversation. Your messages are securely saved to your account.</p>
             <div className="suggestion-area">
-              <span className="suggestion-label">A FEW PLACES TO START</span>
-              <div className="suggestion-grid">
-                {suggestions?.map((suggestion, index) => (
-                  <button
-                    className="suggestion-card"
-                    key={suggestion}
-                    onClick={() => {
-                      void sendMessage(suggestion)
-                    }}
-                  >
-                    <span>0{index + 1}</span>{suggestion}<ArrowUp size={14} className="suggestion-arrow" />
-                  </button>
-                ))}
-              </div>
+              {suggestions.length > 0 ? (
+                <>
+                  <span className="suggestion-label">A FEW PLACES TO START</span>
+                  <div className="suggestion-grid">
+                    {suggestions.map((suggestion, index) => (
+                      <button
+                        className="suggestion-card"
+                        key={suggestion}
+                        onClick={() => {
+                          void sendMessage(suggestion)
+                        }}
+                      >
+                        <span>0{index + 1}</span>{suggestion}<ArrowUp size={14} className="suggestion-arrow" />
+                      </button>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <span className="suggestion-label">Upload and index study sources to get relevant prompts.</span>
+              )}
             </div>
           </div>
         ) : (
@@ -336,12 +419,19 @@ export function ChatWindow({
       {error && <p className="api-error chat-api-error" role="alert">{error}</p>}
       <footer className={`composer-area ${messages.length === 0 ? 'composer-welcome' : ''}`}>
         {messages.length > 0 && (
-          <div className="composer-suggestions">
-            <BrainCircuit size={15} />
-            {suggestions?.slice(0, 2).map((suggestion) => (
-              <button key={suggestion} disabled={isStreaming || isSending || isLoading} onClick={() => setInput(suggestion)}>{suggestion}</button>
-            ))}
-          </div>
+          suggestions.length === 0 ? (
+            <div className="composer-suggestions">
+              <BrainCircuit size={15} />
+              <span>Upload and index study sources for relevant suggestions.</span>
+            </div>
+          ) : followUpSuggestions.length > 0 ? (
+            <div className="composer-suggestions">
+              <BrainCircuit size={15} />
+              {followUpSuggestions.map((suggestion) => (
+                <button key={suggestion} disabled={isStreaming || isSending || isLoading} onClick={() => setInput(suggestion)}>{suggestion}</button>
+              ))}
+            </div>
+          ) : null
         )}
         <form className="composer" onSubmit={submit}>
           <textarea
